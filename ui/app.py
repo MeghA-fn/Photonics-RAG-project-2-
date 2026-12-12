@@ -1,4 +1,7 @@
 import os
+import hmac
+import threading
+
 import streamlit as st
 import requests
 
@@ -12,11 +15,59 @@ st.set_page_config(
 )
 
 # -----------------------------------------------------
+# Demo Usage Limit
+# -----------------------------------------------------
+MAX_DEMO_QUESTIONS = 30
+
+
+@st.cache_resource
+def get_demo_usage():
+    return {
+        "count": 0,
+        "lock": threading.Lock()
+    }
+
+
+# -----------------------------------------------------
+# Demo Password Protection
+# -----------------------------------------------------
+DEMO_PASSWORD = os.getenv("PHOTONICSRAG_DEMO_PASSWORD")
+
+if not DEMO_PASSWORD:
+    st.error("Demo password is not configured.")
+    st.stop()
+
+if not st.session_state.get("authenticated", False):
+
+    st.title("Photonics RAG - Secure Demo")
+
+    entered_password = st.text_input(
+        "Enter demo password:",
+        type="password"
+    )
+
+    if st.button("Unlock Demo"):
+
+        if hmac.compare_digest(entered_password, DEMO_PASSWORD):
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect password. Please try again.")
+
+    st.stop()
+
+
+# Shared usage counter across visitor sessions
+usage = get_demo_usage()
+
+
+# -----------------------------------------------------
 # Title
 # -----------------------------------------------------
 st.title("Photonics RAG Assistant")
 
 st.write("Ask questions related to photonics")
+
 
 # -----------------------------------------------------
 # 13.3 Sidebar
@@ -28,10 +79,15 @@ This AI assistant answers the questions
 related to Photonics world
 """)
 
+
 # -----------------------------------------------------
 # User Input
 # -----------------------------------------------------
-question = st.text_input("Ask a Photonics question:")
+question = st.text_input(
+    "Ask a Photonics question (maximum 500 characters):",
+    max_chars=500
+)
+
 
 # -----------------------------------------------------
 # Ask Button
@@ -43,6 +99,23 @@ if st.button("Ask"):
 
     else:
 
+        # Check shared demo usage limit
+        with usage["lock"]:
+
+            limit_reached = (
+                usage["count"] >= MAX_DEMO_QUESTIONS
+            )
+
+            if not limit_reached:
+                usage["count"] += 1
+
+        if limit_reached:
+
+            st.warning(
+                "Demo question limit reached. Please try again later."
+            )
+            st.stop()
+
         with st.spinner("Searching documents and generating answer..."):
 
             api_url = os.getenv(
@@ -50,55 +123,100 @@ if st.button("Ask"):
                 "http://photonicsrag-api:8000"
             )
 
-            response = requests.post(
-                f"{api_url}/ask",
-                json={
-                    "question": question
-                }
-            )
+            try:
+                response = requests.post(
+                    f"{api_url}/ask",
+                    json={
+                        "question": question
+                    },
+                    timeout=(5, 120)
+                )
 
-            result = response.json()
+                response.raise_for_status()
+                result = response.json()
 
-        # ------------------------------------------------
-        # No Answer Case
-        # ------------------------------------------------
-        if result["status"] == "no_answer_found":
+            except requests.Timeout:
+                st.error(
+                    "The request took too long. Please try again."
+                )
 
-            st.error(result["message"])
+            except requests.ConnectionError:
+                st.error(
+                    "Unable to connect to the Photonics RAG API."
+                )
 
-            st.subheader("Documents Checked")
+            except requests.HTTPError as e:
 
-            for source in result["sources"]:
+                if (
+                    e.response is not None
+                    and e.response.status_code == 429
+                ):
+                    st.error(
+                        "Gemini API quota exhausted. Please try again later."
+                    )
+                else:
+                    st.error(
+                        "The API encountered an error. Please try again later."
+                    )
 
-                pages = ", ".join(str(p) for p in source["pages"])
+            except requests.RequestException:
+                st.error(
+                    "An unexpected network error occurred."
+                )
 
-                st.write(f"📄 {source['document']} (Pages: {pages})")
+            else:
 
-        # ------------------------------------------------
-        # Success Case
-        # ------------------------------------------------
-        else:
+                # ------------------------------------------------
+                # No Answer Case
+                # ------------------------------------------------
+                if result.get("status") == "no_answer_found":
 
-            # 13.8 Better Answer Box
-            st.subheader("💡 Answer")
-            st.info(result["answer"])
+                    st.error(result["message"])
 
-            # 13.7 Confidence Metric
-            st.subheader("Confidence")
-            confidence = result["confidence"]
+                    st.subheader("Documents Checked")
 
-            st.metric(
-                label="Confidence Score",
-                value=f"{confidence:.4f}"
-            )
+                    for source in result["sources"]:
 
-            st.subheader("📄 Sources")
+                        pages = ", ".join(
+                            str(p) for p in source["pages"]
+                        )
 
-            for source in result["sources"]:
+                        st.write(
+                            f"📄 {source['document']} (Pages: {pages})"
+                        )
 
-                pages = ", ".join(str(p) for p in source["pages"])
+                # ------------------------------------------------
+                # Success Case
+                # ------------------------------------------------
+                else:
 
-                st.write(f"📄 {source['document']} (Pages: {pages})")
+                    # 13.8 Better Answer Box
+                    st.subheader("💡 Answer")
+                    st.info(result["answer"])
+
+                    # 13.7 Confidence Metric
+                    st.subheader("Confidence")
+
+                    confidence = result["confidence"]
+
+                    st.metric(
+                        label="Confidence Score",
+                        value=f"{confidence:.4f}"
+                    )
+
+                    # Source Documents
+                    st.subheader("📄 Sources")
+
+                    for source in result["sources"]:
+
+                        pages = ", ".join(
+                            str(p) for p in source["pages"]
+                        )
+
+                        st.write(
+                            f"📄 {source['document']} (Pages: {pages})"
+                        )
+
 
 # -----------------------------------------------------
 # 13.11 Footer
